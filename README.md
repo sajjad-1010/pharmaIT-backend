@@ -1,64 +1,30 @@
-# PharmaLink Backend (Go Fiber)
+# PharmaLink web API
 
-Backend service for PharmaLink B2B pharma marketplace.
+The active Go service uses PostgreSQL. It exposes only phone verification, wholesaler sign-in, medicine listings and orders. The previous modules, worker and documents in docs/ are historical and are not part of the web deployment. Use docker-compose.yml on its own.
 
-Current product model:
-- wholesaler offers are the primary searchable items
-- required fields: `name`, `display_price`
-- optional fields: `expiry_date`, `producer`
-- search is performed on offer `name`
+## Local development
 
-## Stack
-- Go + Fiber
-- PostgreSQL + GORM
-- Redis + Asynq
-- `golang-migrate` for migrations
-- Outbox pattern (`outbox` table + Postgres `LISTEN/NOTIFY`)
-- SSE (`/api/v1/stream/offers`)
-- JWT auth (access + refresh)
-- Zerolog structured logs
-- Docker (`api`, `worker`, `postgres`, `redis`, `nginx`)
+Use a fresh local database. From this directory run
 
-## Run
-See full run instructions in [docs/RUN.md](docs/RUN.md).
-
-## Swagger
-- UI: `GET /api/v1/docs/index.html`
-- JSON: `GET /api/v1/docs/swagger.json`
-
-Generate docs:
-```bash
-go run github.com/swaggo/swag/cmd/swag@latest init -g cmd/api/main.go -o internal/docs
+```sh
+docker compose up -d --wait postgres
+docker compose run --rm migrate
+APP_ENV=development go run ./cmd/api
 ```
 
-## Migration Commands
-```bash
-# Up
-migrate -path migrations -database "postgres://pharmalink:pharmalink@localhost:5432/pharmalink?sslmode=disable" up
+Alternatively copy .env.example to .env and run `docker compose up --build`. Start the Next.js application from pharmaIT-front. The API listens at http://127.0.0.1:8080 and Next proxies /api/v1. Set DATABASE_URL for a different database when running Go directly.
 
-# Down 1 step
-migrate -path migrations -database "postgres://pharmalink:pharmalink@localhost:5432/pharmalink?sslmode=disable" down 1
-```
+In development, a wholesaler with login and password both set to `wholesaler` is inserted if missing. No existing password is overwritten. Customers enter +992 and nine digits. With no SMS_URL the development UI displays the random one-time code. Codes expire after five minutes, allow five attempts and can be resent after one minute.
 
-## Environment Variables
-Copy from `.env.example`. Important variables:
-- `HTTP_ADDR`
-- `CORS_ALLOWED_ORIGINS`
-- `JWT_ACCESS_SECRET`
-- `JWT_REFRESH_SECRET`
-- `PAYMENT_WEBHOOK_SECRET`
-- `POSTGRES_*`
-- `REDIS_*`
-- `NOTIFICATION_PUSH_PROVIDER`
-- `FCM_CREDENTIALS_FILE` or `FCM_CREDENTIALS_JSON`
-- `OUTBOX_CHANNEL`
+## Production configuration
 
-## API Base Path
-- `/api/v1`
+Use a separate production database and credentials. Back up existing data before applying migrations. Migration 12 labels existing offers TJS, preserves old orders and hides offers without dates from customers. Check any legacy prices before going live. Dates are inclusive in Asia/Dushanbe. A purchase creates a separate order per seller and currency in one transaction.
 
-## Related Docs
-- [Run Guide](docs/RUN.md)
-- [Developer Guide](docs/DEVELOPER.md)
-- [API Testing](docs/API_TESTING.md)
-- [Notifications](docs/NOTIFICATIONS.md)
-- [Frontend API Contract](docs/FRONTEND_CATALOG_IMPORT.md)
+* Use APP_ENV=production, HTTPS, a private API behind Next and a strong database password. Never expose the development server or reuse the development DB in production.
+* Set SMS_URL to an HTTPS gateway accepting a JSON POST with `to` (international phone) and `message`. SMS_TOKEN is sent as a bearer token. A 2xx response means accepted. Without these settings production SMS sign-in is unavailable. Configure SMS volume limits at the gateway.
+* Use SELLER_LOGIN, SELLER_NAME and SELLER_PASSWORD (10–72 bytes) on initial startup to provision a wholesaler. Remove them after provisioning. Existing active WHOLESALER accounts use their existing email/login and password.
+* Sessions use an HttpOnly cookie and expire after seven days. Periodically purge expired web_sessions, phone_challenges older than five minutes and login_limits older than 15 minutes.
+
+## Tests
+
+`go test ./internal/shop ./cmd/api` runs unit tests. Set TEST_DATABASE_URL to a separate migrated, disposable PostgreSQL database to include integration tests. They create test accounts and orders without sending messages.

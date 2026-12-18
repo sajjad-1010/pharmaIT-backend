@@ -1,0 +1,130 @@
+package shop
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestListing(t *testing.T) {
+	m := listing{"A", "1.50", "TJS", "2028-02-29"}
+	if !m.valid() {
+		t.Fatal("valid rejected")
+	}
+	for _, p := range []string{"-1", "0", "0.0000", "99.99999", "NaN", "1e9", "100000000"} {
+		m.Price = p
+		if m.valid() {
+			t.Fatalf("accepted %q", p)
+		}
+	}
+	m.Price = "1"
+	m.Expiry = "2027-02-29"
+	if m.valid() {
+		t.Fatal("accepted impossible date")
+	}
+}
+
+// Run against a separate migrated test database. No SMS is sent.
+func TestShop(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set TEST_DATABASE_URL")
+	}
+	ctx := context.Background()
+	db, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	handler := (&Server{DB: db, Development: true}).Routes()
+	request := func(cookie *http.Cookie, method, path string, body any, status int, out any) *http.Cookie {
+		t.Helper()
+		data, _ := json.Marshal(body)
+		r := httptest.NewRequest(method, "/api/v1/"+path, bytes.NewReader(data))
+		r.Header.Set("X-PharmaLink", "web")
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s %s got %d %s", method, path, w.Code, w.Body.String())
+		}
+		if out != nil {
+			if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c := w.Result().Cookies(); len(c) > 0 {
+			return c[0]
+		}
+		return cookie
+	}
+	login := uuid.NewString()
+	if err = CreateSeller(ctx, db, login, login, "Test seller"); err != nil {
+		t.Fatal(err)
+	}
+	var sellerUser User
+	wh := request(nil, "POST", "login", map[string]string{"login": login, "password": login}, 200, &sellerUser)
+	request(nil, "POST", "code", map[string]string{"phone": "+98123456789"}, 400, nil)
+	number := fmt.Sprintf("+992%09d", time.Now().UnixNano()%1000000000)
+	var challenge struct{ DevCode string }
+	request(nil, "POST", "code", map[string]string{"phone": number}, 200, &challenge)
+	input := map[string]string{"phone": number, "code": challenge.DevCode}
+	buyer := request(nil, "POST", "verify", input, 200, nil)
+	request(nil, "POST", "verify", input, 401, nil)
+	request(nil, "GET", "medicines", nil, 401, nil)
+	request(buyer, "POST", "medicines", nil, 403, nil)
+	request(wh, "POST", "orders", nil, 403, nil)
+	for _, m := range []listing{{"Expired", "1", "USD", "2000-01-01"}, {"One", "1.25", "USD", "2099-01-01"}, {"Two", "15", "TJS", "2099-01-01"}} {
+		request(wh, "POST", "medicines", m, 200, nil)
+	}
+	var all, visible []Medicine
+	request(wh, "GET", "medicines", nil, 200, &all)
+	request(buyer, "GET", "medicines", nil, 200, &visible)
+	var items []line
+	for _, m := range visible {
+		if m.SellerID == sellerUser.ID {
+			items = append(items, line{uuid.MustParse(m.ID), 2, m.Version})
+		}
+	}
+	if len(all) != 3 || len(items) != 2 {
+		t.Fatal("unexpected catalog filtering")
+	}
+	var expired line
+	for _, m := range all {
+		if m.Expired {
+			expired = line{uuid.MustParse(m.ID), 2, m.Version}
+		}
+	}
+	request(buyer, "POST", "orders", map[string]any{"items": append(items, expired)}, 409, nil)
+	var orders []struct{ ID, Total, Currency, Status string }
+	request(buyer, "GET", "orders", nil, 200, &orders)
+	if len(orders) != 0 {
+		t.Fatal("partial checkout")
+	}
+	request(buyer, "POST", "orders", map[string]any{"items": items}, 200, nil)
+	request(wh, "GET", "orders", nil, 200, &orders)
+	if len(orders) != 2 {
+		t.Fatal("currencies must be separated")
+	}
+	for _, o := range orders {
+		if o.Total != map[string]string{"USD": "2.5000", "TJS": "30.0000"}[o.Currency] {
+			t.Fatal(o)
+		}
+		request(wh, "PATCH", "orders/"+o.ID, map[string]string{"status": "CONFIRMED"}, 200, nil)
+	}
+	request(wh, "PUT", "medicines/"+items[0].ID.String(), listing{"Changed", "40", "USD", "2099-01-01"}, 200, nil)
+	request(buyer, "POST", "orders", map[string]any{"items": items}, 409, nil)
+	request(buyer, "POST", "logout", nil, 200, nil)
+	request(buyer, "GET", "me", nil, 401, nil)
+}

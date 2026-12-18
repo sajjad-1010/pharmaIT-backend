@@ -1,183 +1,51 @@
+// The web app exposes only sign-in, medicine listings and orders.
 package main
 
 import (
 	"context"
+	"log"
+	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
-	"pharmalink/server/internal/app"
-	"pharmalink/server/internal/auth"
-	"pharmalink/server/internal/cache"
-	"pharmalink/server/internal/config"
-	"pharmalink/server/internal/db"
-	"pharmalink/server/internal/db/model"
-	_ "pharmalink/server/internal/docs"
-	"pharmalink/server/internal/http/middleware"
-	"pharmalink/server/internal/logger"
-	"pharmalink/server/internal/modules/discounts"
-	"pharmalink/server/internal/modules/notifications"
-	"pharmalink/server/internal/modules/offers"
-	"pharmalink/server/internal/modules/orders"
-	"pharmalink/server/internal/modules/outbox"
-	"pharmalink/server/internal/modules/payments"
-	"pharmalink/server/internal/modules/rare"
-	"pharmalink/server/internal/modules/sse"
-	"pharmalink/server/internal/modules/users"
-	"pharmalink/server/internal/rbac"
-
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/fiber/v2/middleware/cors"
-	swagger "github.com/gofiber/swagger"
-	"github.com/swaggo/swag"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"pharmalink/server/internal/shop"
 )
 
-// @title PharmaLink API
-// @version 1.0
-// @description Backend API for PharmaLink B2B marketplace
-// @BasePath /api/v1
-// @schemes http https
-// @securityDefinitions.apikey BearerAuth
-// @in header
-// @name Authorization
-
 func main() {
-	cfg, err := config.Load()
+	ctx := context.Background()
+	url := os.Getenv("DATABASE_URL")
+	dev := os.Getenv("APP_ENV") == "development"
+	if url == "" && dev {
+		url = "postgres://pharmalink:pharmalink@127.0.0.1:5432/pharmalink?sslmode=disable"
+	}
+	if url == "" {
+		log.Fatal("DATABASE_URL required")
+	}
+	db, err := pgxpool.New(ctx, url)
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
-
-	log := logger.New(cfg.AppEnv)
-
-	dbConn, err := db.NewPostgres(cfg.Postgres, log)
-	if err != nil {
-		log.Fatal().Err(err).Msg("failed to connect postgres")
+	defer db.Close()
+	if err = db.Ping(ctx); err != nil {
+		log.Fatal(err)
 	}
-	sqlDB, _ := dbConn.DB()
-	defer sqlDB.Close()
-
-	if cfg.AppEnv == "development" {
-		if err := app.EnsureDevSeedUsers(context.Background(), dbConn, log); err != nil {
-			log.Fatal().Err(err).Msg("failed to seed development users")
+	if dev {
+		if err := shop.CreateSeller(ctx, db, "wholesaler", "wholesaler", "PharmaLink"); err != nil {
+			log.Fatal(err)
 		}
 	}
-
-	redisClient := cache.NewRedis(cfg.Redis)
-	if err := cache.Ping(context.Background(), redisClient); err != nil {
-		log.Fatal().Err(err).Msg("failed to connect redis")
+	if os.Getenv("SELLER_LOGIN") != "" {
+		if err := shop.CreateSeller(ctx, db, os.Getenv("SELLER_LOGIN"), os.Getenv("SELLER_PASSWORD"), os.Getenv("SELLER_NAME")); err != nil {
+			log.Fatal(err)
+		}
 	}
-	defer redisClient.Close()
-
-	authSvc := auth.NewService(cfg.JWT)
-	outboxSvc := outbox.NewService(dbConn, cfg.OutboxChannel)
-	sseBroker := sse.NewBroker()
-	pushProvider := notifications.NewPushProvider(cfg.Notification, log)
-	notificationSvc := notifications.NewService(dbConn, pushProvider, log)
-
-	userSvc := users.NewService(dbConn, authSvc)
-	userHandler := users.NewHandler(userSvc)
-
-	offersSvc := offers.NewService(dbConn, redisClient, outboxSvc)
-	offersHandler := offers.NewHandler(offersSvc)
-
-	ordersSvc := orders.NewService(dbConn, outboxSvc)
-	ordersHandler := orders.NewHandler(ordersSvc)
-
-	rareSvc := rare.NewService(dbConn, outboxSvc)
-	rareHandler := rare.NewHandler(rareSvc)
-
-	paymentSvc := payments.NewService(dbConn, cfg.Payment, outboxSvc)
-	paymentHandler := payments.NewHandler(paymentSvc)
-
-	notificationHandler := notifications.NewHandler(notificationSvc)
-
-	sseHandler := sse.NewHandler(sse.NewStreamHandler(sseBroker))
-
-	go sse.StartRedisBridge(context.Background(), redisClient, "sse_offers", sseBroker, log)
-
-	app := fiber.New(fiber.Config{
-		AppName:      cfg.AppName,
-		ErrorHandler: middleware.ErrorHandler(),
-		ReadTimeout:  20 * time.Second,
-		WriteTimeout: 20 * time.Second,
-		IdleTimeout:  60 * time.Second,
-	})
-
-	app.Use(middleware.RequestID())
-	app.Use(middleware.Recover(log))
-	app.Use(middleware.Logging(log))
-	app.Use(cors.New(cors.Config{
-		AllowOrigins:     cfg.CORS.AllowedOrigins,
-		AllowMethods:     "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-		AllowHeaders:     "Authorization,Content-Type,X-Request-ID,X-Signature",
-		ExposeHeaders:    "X-Request-ID",
-		AllowCredentials: false,
-		MaxAge:           300,
-	}))
-	app.Use(func(c *fiber.Ctx) error {
-		err := c.Next()
-		_ = middleware.RateLimitedLog(log)(c)
-		return err
-	})
-
-	app.Get("/health", func(c *fiber.Ctx) error {
-		return c.JSON(fiber.Map{
-			"status": "ok",
-			"time":   time.Now().UTC(),
-		})
-	})
-
-	v1 := app.Group("/api/v1")
-	v1.Get("/docs/swagger.json", func(c *fiber.Ctx) error {
-		doc, err := swag.ReadDoc()
-		if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-				"error": fiber.Map{
-					"code":    "SWAGGER_NOT_GENERATED",
-					"message": "swagger spec is not generated yet; run `make swagger`",
-				},
-			})
-		}
-		c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
-		return c.SendString(doc)
-	})
-	v1.Get("/docs", func(c *fiber.Ctx) error {
-		return c.Redirect("/api/v1/docs/index.html", fiber.StatusTemporaryRedirect)
-	})
-	v1.Get("/docs/*", swagger.New(swagger.Config{
-		URL: "/api/v1/docs/swagger.json",
-	}))
-
-	discountsSvc := discounts.NewService(dbConn, outboxSvc)
-	discountsHandler := discounts.NewHandler(discountsSvc)
-
-	authMW := middleware.JWTAuth(authSvc)
-	adminOnly := rbac.Allow(model.UserRoleAdmin)
-	wholesalerOnly := rbac.Allow(model.UserRoleWholesaler)
-	pharmacyOnly := rbac.Allow(model.UserRolePharmacy)
-
-	userHandler.RegisterRoutes(v1, authMW, adminOnly)
-	offersHandler.RegisterRoutes(v1, authMW, wholesalerOnly)
-	ordersHandler.RegisterRoutes(v1, authMW)
-	rareHandler.RegisterRoutes(v1, authMW)
-	paymentHandler.RegisterRoutes(v1, authMW)
-	notificationHandler.RegisterRoutes(v1, authMW)
-	discountsHandler.RegisterRoutes(v1, authMW, wholesalerOnly, pharmacyOnly)
-	sseHandler.RegisterRoutes(v1)
-
-	go func() {
-		log.Info().Str("addr", cfg.HTTPAddr).Msg("api server started")
-		if err := app.Listen(cfg.HTTPAddr); err != nil {
-			log.Fatal().Err(err).Msg("api server crashed")
-		}
-	}()
-
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_ = app.ShutdownWithContext(ctx)
+	addr := os.Getenv("HTTP_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:8080"
+	}
+	api := &shop.Server{DB: db, Development: dev, SMSURL: os.Getenv("SMS_URL"), SMSToken: os.Getenv("SMS_TOKEN")}
+	srv := http.Server{Addr: addr, Handler: api.Routes(), ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
+	log.Printf("PharmaLink API listening on %s", addr)
+	log.Fatal(srv.ListenAndServe())
 }

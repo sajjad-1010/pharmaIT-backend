@@ -45,7 +45,8 @@ func TestShop(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	handler := (&Server{DB: db, Development: true}).Routes()
+	server := &Server{DB: db, Development: true}
+	handler := server.Routes()
 	request := func(cookie *http.Cookie, method, path string, body any, status int, out any) *http.Cookie {
 		t.Helper()
 		data, _ := json.Marshal(body)
@@ -77,6 +78,10 @@ func TestShop(t *testing.T) {
 	wh := request(nil, "POST", "login", map[string]string{"login": login, "password": login}, 200, &sellerUser)
 	request(nil, "POST", "code", map[string]string{"phone": "+98123456789"}, 400, nil)
 	number := fmt.Sprintf("+992%09d", time.Now().UnixNano()%1000000000)
+	// A missing production gateway must never fall back to showing the code.
+	server.Development = false
+	request(nil, "POST", "code", map[string]string{"phone": number}, 503, nil)
+	server.Development = true
 	var challenge struct{ DevCode string }
 	request(nil, "POST", "code", map[string]string{"phone": number}, 200, &challenge)
 	input := map[string]string{"phone": number, "code": challenge.DevCode}
@@ -117,6 +122,18 @@ func TestShop(t *testing.T) {
 	if len(orders) != 2 {
 		t.Fatal("currencies must be separated")
 	}
+	otherLogin := uuid.NewString()
+	if err = CreateSeller(ctx, db, otherLogin, otherLogin, "Second seller"); err != nil {
+		t.Fatal(err)
+	}
+	other := request(nil, "POST", "login", map[string]string{"login": otherLogin, "password": otherLogin}, 200, nil)
+	var foreignOrders []any
+	request(other, "GET", "orders", nil, 200, &foreignOrders)
+	if len(foreignOrders) != 0 {
+		t.Fatal("seller saw another seller's order")
+	}
+	request(other, "PATCH", "orders/"+orders[0].ID, map[string]string{"status": "CANCELED"}, 409, nil)
+	request(other, "DELETE", "medicines/"+items[0].ID.String(), nil, 409, nil)
 	for _, o := range orders {
 		if o.Total != map[string]string{"USD": "2.5000", "TJS": "30.0000"}[o.Currency] {
 			t.Fatal(o)

@@ -28,3 +28,5 @@ Use a separate production database and credentials. Back up existing data before
 ## Tests
 
 `go test ./internal/shop ./cmd/api` runs unit tests. Set TEST_DATABASE_URL to a separate migrated, disposable PostgreSQL database to include integration tests. They create test accounts and orders without sending messages.
+
+Migration 14 adds a seller-managed sold-out flag, sale units and an optional delivery address. Apply it before deploying the API. Availability is a listing status, not an inventory count. Orders retain the unit, manufacturer and address at checkout, including both orders for mixed currencies. The service takes no online payment and schedules no delivery.

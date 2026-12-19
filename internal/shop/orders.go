@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -16,8 +18,15 @@ type line struct {
 }
 
 func (s *Server) checkout(_ http.ResponseWriter, r *http.Request, u User) (any, error) {
-	var in struct{ Items []line }
+	var in struct {
+		Items   []line
+		Address string
+	}
 	if read(r, &in) != nil || len(in.Items) < 1 || len(in.Items) > 100 {
+		return nil, invalid
+	}
+	in.Address = strings.TrimSpace(in.Address)
+	if utf8.RuneCountInString(in.Address) > 300 {
 		return nil, invalid
 	}
 	ctx := r.Context()
@@ -33,7 +42,7 @@ func (s *Server) checkout(_ http.ResponseWriter, r *http.Request, u User) (any, 
 			var sellerID, currency string
 			err := tx.QueryRow(ctx, `SELECT o.wholesaler_id::text,o.currency FROM wholesaler_offers o
     JOIN store_seller s ON s.user_id=o.wholesaler_id JOIN users a ON s.user_id=a.id WHERE o.id=$1 AND o.is_active AND a.status='ACTIVE'
-    AND o.display_price>0 AND o.expiry_date>=`+today+` AND o.updated_at::text=$2 FOR SHARE`, item.ID, item.Version).Scan(&sellerID, &currency)
+    AND NOT o.sold_out AND o.display_price>0 AND o.expiry_date>=`+today+` AND o.updated_at::text=$2 FOR SHARE`, item.ID, item.Version).Scan(&sellerID, &currency)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return stale
 			}
@@ -42,15 +51,15 @@ func (s *Server) checkout(_ http.ResponseWriter, r *http.Request, u User) (any, 
 			}
 			id, ok := orders[currency]
 			if !ok {
-				err = tx.QueryRow(ctx, `INSERT INTO orders(pharmacy_id,wholesaler_id,status,currency)
-    VALUES($1,$2,'CREATED',$3) RETURNING id::text`, u.ID, sellerID, currency).Scan(&id)
+				err = tx.QueryRow(ctx, `INSERT INTO orders(pharmacy_id,wholesaler_id,status,currency,delivery_address)
+    VALUES($1,$2,'CREATED',$3,$4) RETURNING id::text`, u.ID, sellerID, currency, in.Address).Scan(&id)
 				if err != nil {
 					return err
 				}
 				orders[currency] = id
 			}
-			_, err = tx.Exec(ctx, `INSERT INTO order_items(order_id,offer_id,item_name,producer,qty,unit_price,line_total,expiry_date)
-   SELECT $1,id,name,producer,$2::int,display_price,display_price*$2::int,expiry_date FROM wholesaler_offers WHERE id=$3`, id, item.Qty, item.ID)
+			_, err = tx.Exec(ctx, `INSERT INTO order_items(order_id,offer_id,item_name,producer,qty,unit_price,line_total,expiry_date,sale_unit)
+   SELECT $1,id,name,producer,$2::int,display_price,display_price*$2::int,expiry_date,sale_unit FROM wholesaler_offers WHERE id=$3`, id, item.Qty, item.ID)
 			if err != nil {
 				return err
 			}
@@ -68,8 +77,8 @@ func (s *Server) checkout(_ http.ResponseWriter, r *http.Request, u User) (any, 
 
 func (s *Server) orders(_ http.ResponseWriter, r *http.Request, u User) (any, error) {
 	rows, err := s.DB.Query(r.Context(), `SELECT json_build_object('id',o.id,'date',o.created_at,'status',o.status,
- 'contact',CASE WHEN $1::boolean THEN a.phone ELSE w.name END,'currency',o.currency,'total',o.total_amount::text,
- 'items',(SELECT json_agg(json_build_object('name',i.item_name,'price',i.unit_price::text,'qty',i.qty,'expiry',i.expiry_date) ORDER BY i.item_name)
+ 'address',o.delivery_address,'contact',CASE WHEN $1::boolean THEN a.phone ELSE w.name END,'currency',o.currency,'total',o.total_amount::text,
+ 'items',(SELECT json_agg(json_build_object('name',i.item_name,'producer',i.producer,'unit',i.sale_unit,'price',i.unit_price::text,'qty',i.qty,'expiry',i.expiry_date) ORDER BY i.item_name)
  FROM order_items i WHERE i.order_id=o.id))
  FROM orders o JOIN users a ON a.id=o.pharmacy_id JOIN store_seller s ON s.user_id=o.wholesaler_id JOIN wholesalers w ON w.user_id=s.user_id
  WHERE CASE WHEN $1 THEN o.wholesaler_id ELSE o.pharmacy_id END=$2 ORDER BY o.created_at DESC`, u.Role == seller, u.ID)

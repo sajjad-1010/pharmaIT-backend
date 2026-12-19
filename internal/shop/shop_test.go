@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 )
 
 func TestListing(t *testing.T) {
-	m := listing{"A", "1.50", "TJS", "2028-02-29"}
+	m := listing{Name: "A", Price: "1.50", Currency: "TJS", Expiry: "2028-02-29"}
 	if !m.valid() {
 		t.Fatal("valid rejected")
 	}
@@ -90,7 +91,7 @@ func TestShop(t *testing.T) {
 	request(nil, "GET", "medicines", nil, 401, nil)
 	request(buyer, "POST", "medicines", nil, 403, nil)
 	request(wh, "POST", "orders", nil, 403, nil)
-	for _, m := range []listing{{"Expired", "1", "USD", "2000-01-01"}, {"One", "1.25", "USD", "2099-01-01"}, {"Two", "15", "TJS", "2099-01-01"}} {
+	for _, m := range []listing{{Name: "Expired", Price: "1", Currency: "USD", Expiry: "2000-01-01"}, {Name: "One", Producer: "Factory", Unit: "Box", Price: "1.25", Currency: "USD", Expiry: "2099-01-01"}, {Name: "Two", Price: "15", Currency: "TJS", Expiry: "2099-01-01"}} {
 		request(wh, "POST", "medicines", m, 200, nil)
 	}
 	var all, visible []Medicine
@@ -110,12 +111,16 @@ func TestShop(t *testing.T) {
 		}
 	}
 	request(buyer, "POST", "orders", map[string]any{"items": append(items, expired)}, 409, nil)
-	var orders []struct{ ID, Total, Currency, Status string }
+	var orders []struct {
+		ID, Total, Currency, Status, Address string
+		Items                                []struct{ Producer, Unit string }
+	}
 	request(buyer, "GET", "orders", nil, 200, &orders)
 	if len(orders) != 0 {
 		t.Fatal("partial checkout")
 	}
-	request(buyer, "POST", "orders", map[string]any{"items": items}, 200, nil)
+	request(buyer, "POST", "orders", map[string]any{"items": items, "address": strings.Repeat("a", 301)}, 400, nil)
+	request(buyer, "POST", "orders", map[string]any{"items": items, "address": "  Office 1 "}, 200, nil)
 	request(wh, "GET", "orders", nil, 200, &orders)
 	if len(orders) != 2 {
 		t.Fatal("currencies must be separated")
@@ -152,13 +157,26 @@ func TestShop(t *testing.T) {
 	}
 	request(buyer, "POST", "orders", map[string]any{"items": []line{{uuid.MustParse(foreignID), 1, foreignVersion}}}, 409, nil)
 	for _, o := range orders {
+		if o.Address != "Office 1" || len(o.Items) != 1 || (o.Currency == "USD" && (o.Items[0].Unit != "Box" || o.Items[0].Producer != "Factory")) {
+			t.Fatal(o)
+		}
 		if o.Total != map[string]string{"USD": "2.5000", "TJS": "30.0000"}[o.Currency] {
 			t.Fatal(o)
 		}
 		request(wh, "PATCH", "orders/"+o.ID, map[string]string{"status": "CONFIRMED"}, 200, nil)
 	}
-	request(wh, "PUT", "medicines/"+items[0].ID.String(), listing{"Changed", "40", "USD", "2099-01-01"}, 200, nil)
+	request(wh, "PUT", "medicines/"+items[0].ID.String(), listing{Name: "Changed", SoldOut: true, Price: "40", Currency: "USD", Expiry: "2099-01-01"}, 200, nil)
 	request(buyer, "POST", "orders", map[string]any{"items": items}, 409, nil)
+	request(buyer, "GET", "medicines", nil, 200, &visible)
+	for _, m := range visible {
+		if m.ID == items[0].ID.String() {
+			if !m.SoldOut {
+				t.Fatal("stock flag not saved")
+			}
+			items[0].Version = m.Version
+			request(buyer, "POST", "orders", map[string]any{"items": items}, 409, nil)
+		}
+	}
 	request(buyer, "POST", "logout", nil, 200, nil)
 	request(buyer, "GET", "me", nil, 401, nil)
 }

@@ -18,11 +18,11 @@ In development, a wholesaler with login and password both set to `wholesaler` is
 
 ## Production configuration
 
-Use a separate production database and credentials. Back up existing data before applying migrations. Migration 12 labels existing offers TJS, preserves old orders and hides offers without dates from customers. Check any legacy prices before going live. Dates are inclusive in Asia/Dushanbe. A purchase creates a separate order per seller and currency in one transaction.
+Use a separate production database and credentials. Back up existing data before applying migrations. Migration 12 labels existing offers TJS, preserves old orders and hides offers without dates from customers. Check any legacy prices before going live. Dates are inclusive in Asia/Dushanbe. A mixed basket creates one order per currency in a single transaction.
 
 * Use APP_ENV=production, HTTPS, a private API behind Next and a strong database password. Never expose the development server or reuse the development DB in production.
 * Set SMS_URL to an HTTPS gateway accepting a JSON POST with `to` (international phone) and `message`. SMS_TOKEN is sent as a bearer token. A 2xx response means accepted. Without these settings production SMS sign-in is unavailable. Configure SMS volume limits at the gateway.
-* Use SELLER_LOGIN, SELLER_NAME and SELLER_PASSWORD (10–72 bytes) on initial startup to provision a wholesaler. Remove them after provisioning. Existing active WHOLESALER accounts use their existing email/login and password.
+* Migration 13 adds a single store owner. On first start set SELLER_LOGIN to an existing active wholesaler, or set SELLER_LOGIN, SELLER_NAME and SELLER_PASSWORD (10–72 bytes) to provision a new one. Without configuration, production can bind the only active wholesaler. With multiple existing wholesalers, select the owner explicitly. Remove the credentials after provisioning. The binding persists across restarts. Other sellers, their listings and historical orders stay in the database and are excluded from the storefront.
 * Sessions use an HttpOnly cookie and expire after seven days. Periodically purge expired web_sessions, phone_challenges older than five minutes and login_limits older than 15 minutes.
 
 ## Tests

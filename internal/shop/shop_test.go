@@ -71,7 +71,7 @@ func TestShop(t *testing.T) {
 		return cookie
 	}
 	login := uuid.NewString()
-	if err = CreateSeller(ctx, db, login, login, "Test seller"); err != nil {
+	if err = ConfigureSeller(ctx, db, login, login, "Test seller"); err != nil {
 		t.Fatal(err)
 	}
 	var sellerUser User
@@ -98,9 +98,7 @@ func TestShop(t *testing.T) {
 	request(buyer, "GET", "medicines", nil, 200, &visible)
 	var items []line
 	for _, m := range visible {
-		if m.SellerID == sellerUser.ID {
-			items = append(items, line{uuid.MustParse(m.ID), 2, m.Version})
-		}
+		items = append(items, line{uuid.MustParse(m.ID), 2, m.Version})
 	}
 	if len(all) != 3 || len(items) != 2 {
 		t.Fatal("unexpected catalog filtering")
@@ -123,17 +121,36 @@ func TestShop(t *testing.T) {
 		t.Fatal("currencies must be separated")
 	}
 	otherLogin := uuid.NewString()
-	if err = CreateSeller(ctx, db, otherLogin, otherLogin, "Second seller"); err != nil {
+	if err = ConfigureSeller(ctx, db, otherLogin, otherLogin, "Other"); err == nil {
+		t.Fatal("seller replaced")
+	}
+	// An existing legacy account must not be able to sign in, reuse a session or sell.
+	var otherID, foreignID, foreignVersion string
+	err = db.QueryRow(ctx, `WITH added AS (
+ INSERT INTO users(email,password_hash,role,status) SELECT $1,password_hash,'WHOLESALER','ACTIVE' FROM users WHERE id=$2 RETURNING id)
+ INSERT INTO wholesalers(user_id,name) SELECT id,'Legacy' FROM added RETURNING user_id::text`, otherLogin, sellerUser.ID).Scan(&otherID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	other := request(nil, "POST", "login", map[string]string{"login": otherLogin, "password": otherLogin}, 200, nil)
-	var foreignOrders []any
-	request(other, "GET", "orders", nil, 200, &foreignOrders)
-	if len(foreignOrders) != 0 {
-		t.Fatal("seller saw another seller's order")
+	request(nil, "POST", "login", map[string]string{"login": otherLogin, "password": login}, 401, nil)
+	rec := httptest.NewRecorder()
+	if _, err = server.signIn(rec, httptest.NewRequest("GET", "/", nil), User{ID: otherID, Role: seller}); err != nil {
+		t.Fatal(err)
 	}
-	request(other, "PATCH", "orders/"+orders[0].ID, map[string]string{"status": "CANCELED"}, 409, nil)
-	request(other, "DELETE", "medicines/"+items[0].ID.String(), nil, 409, nil)
+	other := rec.Result().Cookies()[0]
+	request(other, "GET", "orders", nil, 401, nil)
+	request(other, "PATCH", "orders/"+orders[0].ID, map[string]string{"status": "CANCELED"}, 401, nil)
+	request(other, "DELETE", "medicines/"+items[0].ID.String(), nil, 401, nil)
+	err = db.QueryRow(ctx, `INSERT INTO wholesaler_offers(wholesaler_id,name,display_price,currency,expiry_date)
+ VALUES($1,'Hidden',1,'TJS','2099-01-01') RETURNING id::text,updated_at::text`, otherID).Scan(&foreignID, &foreignVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(buyer, "GET", "medicines", nil, 200, &visible)
+	if len(visible) != 2 {
+		t.Fatal("foreign listing visible")
+	}
+	request(buyer, "POST", "orders", map[string]any{"items": []line{{uuid.MustParse(foreignID), 1, foreignVersion}}}, 409, nil)
 	for _, o := range orders {
 		if o.Total != map[string]string{"USD": "2.5000", "TJS": "30.0000"}[o.Currency] {
 			t.Fatal(o)

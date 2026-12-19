@@ -67,7 +67,7 @@ func (s *Server) endpoint(role string, fn action) http.HandlerFunc {
 		if err == nil && role != "" {
 			err = s.DB.QueryRow(r.Context(), `SELECT u.id::text,u.role::text,COALESCE(w.name,u.phone,u.email)
       FROM web_sessions s JOIN users u ON u.id=s.user_id LEFT JOIN wholesalers w ON w.user_id=u.id
-      WHERE s.token_hash=$1 AND s.expires_at>now() AND u.status='ACTIVE' AND u.role IN ('WHOLESALER','PHARMACY')`, tokenHash(r)).Scan(&user.ID, &user.Role, &user.Name)
+      WHERE s.token_hash=$1 AND s.expires_at>now() AND u.status='ACTIVE' AND (u.role='PHARMACY' OR (u.role='WHOLESALER' AND u.id=(SELECT user_id FROM store_seller)))`, tokenHash(r)).Scan(&user.ID, &user.Role, &user.Name)
 			if errors.Is(err, pgx.ErrNoRows) {
 				err = failure{401, "session"}
 			}

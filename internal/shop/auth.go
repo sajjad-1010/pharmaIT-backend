@@ -25,20 +25,59 @@ var codeRE = regexp.MustCompile(`^[0-9]{6}$`)
 
 const sessionName = "pl_session"
 
-func CreateSeller(ctx context.Context, db *pgxpool.Pool, login, password, name string) error {
-	login = strings.TrimSpace(login)
-	if name == "" || login == "" || len(password) < 10 {
-		return errors.New("seller needs a name, login and password of at least 10 bytes")
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	_, err = db.Exec(ctx, `WITH added AS (
- INSERT INTO users(email,password_hash,role,status) VALUES($1,$2,'WHOLESALER','ACTIVE')
- ON CONFLICT(email) DO NOTHING RETURNING id)
- INSERT INTO wholesalers(user_id,name,country) SELECT id,$3,'TJ' FROM added`, login, string(hash), name)
-	return err
+// ConfigureSeller binds this store once. Restarts cannot replace its owner or password.
+func ConfigureSeller(ctx context.Context, db *pgxpool.Pool, login, password, name string) error {
+	login, name = strings.TrimSpace(login), strings.TrimSpace(name)
+	return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+		// Serialize provisioning across API replicas, including when the table is empty.
+		if _, err := tx.Exec(ctx, "LOCK TABLE store_seller IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+			return err
+		}
+		var bound bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM store_seller)").Scan(&bound); err != nil {
+			return err
+		}
+		if bound {
+			if login == "" {
+				return nil
+			}
+			var matches bool
+			if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT FROM store_seller s JOIN users u ON u.id=s.user_id WHERE u.email=$1)", login).Scan(&matches); err != nil {
+				return err
+			}
+			if !matches {
+				return errors.New("store already has a different seller")
+			}
+			return nil
+		}
+		if login != "" && password != "" {
+			if name == "" || len(password) < 10 || len(password) > 72 || len(login) > 160 {
+				return errors.New("invalid seller name, login or password (10–72 bytes)")
+			}
+			hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `WITH added AS (
+    INSERT INTO users(email,password_hash,role,status) VALUES($1,$2,'WHOLESALER','ACTIVE')
+    ON CONFLICT(email) DO NOTHING RETURNING id)
+    INSERT INTO wholesalers(user_id,name,country) SELECT id,$3,'TJ' FROM added`, login, string(hash), name); err != nil {
+				return err
+			}
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO store_seller(user_id)
+    SELECT id FROM (
+      SELECT u.id, count(*) OVER () AS candidates FROM wholesalers w JOIN users u ON u.id=w.user_id
+      WHERE u.status='ACTIVE' AND u.role='WHOLESALER' AND ($1='' OR u.email=$1)
+    ) selected WHERE candidates=1`, login)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("set SELLER_LOGIN to one active seller or provision with SELLER_NAME and SELLER_PASSWORD")
+		}
+		return nil
+	})
 }
 
 func tokenHash(r *http.Request) []byte {
@@ -99,7 +138,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, _ User) (any, err
 	}
 	u := User{Role: seller}
 	var hash string
-	err := s.DB.QueryRow(r.Context(), `SELECT u.id::text,w.name,u.password_hash FROM users u JOIN wholesalers w ON w.user_id=u.id
+	err := s.DB.QueryRow(r.Context(), `SELECT u.id::text,w.name,u.password_hash FROM users u JOIN wholesalers w ON w.user_id=u.id JOIN store_seller owner ON owner.user_id=u.id
  WHERE u.email=$1 AND u.status='ACTIVE' AND u.role='WHOLESALER'`, login).Scan(&u.ID, &u.Name, &hash)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err

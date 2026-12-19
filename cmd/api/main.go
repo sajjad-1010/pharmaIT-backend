@@ -30,15 +30,12 @@ func main() {
 	if err = db.Ping(ctx); err != nil {
 		log.Fatal(err)
 	}
-	if dev {
-		if err := shop.CreateSeller(ctx, db, "wholesaler", "wholesaler", "PharmaLink"); err != nil {
-			log.Fatal(err)
-		}
+	login, password, name := os.Getenv("SELLER_LOGIN"), os.Getenv("SELLER_PASSWORD"), os.Getenv("SELLER_NAME")
+	if dev && login == "" {
+		login, password, name = "wholesaler", "wholesaler", "PharmaLink"
 	}
-	if os.Getenv("SELLER_LOGIN") != "" {
-		if err := shop.CreateSeller(ctx, db, os.Getenv("SELLER_LOGIN"), os.Getenv("SELLER_PASSWORD"), os.Getenv("SELLER_NAME")); err != nil {
-			log.Fatal(err)
-		}
+	if err := shop.ConfigureSeller(ctx, db, login, password, name); err != nil {
+		log.Fatal(err)
 	}
 	addr := os.Getenv("HTTP_ADDR")
 	if addr == "" {

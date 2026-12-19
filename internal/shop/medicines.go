@@ -16,8 +16,6 @@ const today = "(now() AT TIME ZONE 'Asia/Dushanbe')::date"
 type Medicine struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
-	Seller   string `json:"seller"`
-	SellerID string `json:"sellerId"`
 	Price    string `json:"price"`
 	Currency string `json:"currency"`
 	Expiry   string `json:"expiry"`
@@ -26,12 +24,12 @@ type Medicine struct {
 }
 
 func (s *Server) medicines(_ http.ResponseWriter, r *http.Request, u User) (any, error) {
-	rows, err := s.DB.Query(r.Context(), `SELECT o.id::text,o.name,w.name,w.user_id::text,o.display_price::text,o.currency,
+	rows, err := s.DB.Query(r.Context(), `SELECT o.id::text,o.name,o.display_price::text,o.currency,
  COALESCE(o.expiry_date::text,''),COALESCE(o.expiry_date<`+today+`,true),o.updated_at::text
- FROM wholesaler_offers o JOIN wholesalers w ON o.wholesaler_id=w.user_id JOIN users a ON a.id=w.user_id
+ FROM wholesaler_offers o JOIN store_seller s ON o.wholesaler_id=s.user_id JOIN users a ON a.id=s.user_id
  WHERE o.is_active AND a.status='ACTIVE' AND
- (($1::boolean AND o.wholesaler_id=$2) OR (NOT $1 AND o.expiry_date>=`+today+` AND o.display_price>0))
- ORDER BY o.updated_at DESC,o.id`, u.Role == seller, u.ID)
+ ($1::boolean OR (o.expiry_date>=`+today+` AND o.display_price>0))
+ ORDER BY o.updated_at DESC,o.id`, u.Role == seller)
 	if err != nil {
 		return nil, err
 	}

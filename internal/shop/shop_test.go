@@ -177,6 +177,7 @@ func TestShop(t *testing.T) {
 			request(buyer, "POST", "orders", map[string]any{"items": items}, 409, nil)
 		}
 	}
+	testImport(t, handler, wh, buyer)
 	request(buyer, "POST", "logout", nil, 200, nil)
 	request(buyer, "GET", "me", nil, 401, nil)
 }

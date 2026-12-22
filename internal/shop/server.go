@@ -56,7 +56,11 @@ func (s *Server) endpoint(role string, fn action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		r.Body = http.MaxBytesReader(w, r.Body, 65536)
+		limit := int64(65536)
+		if r.Pattern == importRoute {
+			limit = 5 << 20
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		var user User
 		var err error
 		var out any
@@ -100,6 +104,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/logout", s.endpoint("", s.logout))
 	mux.HandleFunc("GET /api/v1/me", s.endpoint("both", func(_ http.ResponseWriter, _ *http.Request, u User) (any, error) { return u, nil }))
 	mux.HandleFunc("GET /api/v1/medicines", s.endpoint("both", s.medicines))
+	mux.HandleFunc(importRoute, s.endpoint(seller, s.importMedicines))
 	mux.HandleFunc("POST /api/v1/medicines", s.endpoint(seller, s.save))
 	mux.HandleFunc("PUT /api/v1/medicines/{id}", s.endpoint(seller, s.save))
 	mux.HandleFunc("DELETE /api/v1/medicines/{id}", s.endpoint(seller, s.archive))

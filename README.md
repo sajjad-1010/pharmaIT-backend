@@ -30,3 +30,9 @@ Use a separate production database and credentials. Back up existing data before
 `go test ./internal/shop ./cmd/api` runs unit tests. Set TEST_DATABASE_URL to a separate migrated, disposable PostgreSQL database to include integration tests. They create test accounts and orders without sending messages.
 
 Migration 14 adds a seller-managed sold-out flag, sale units and an optional delivery address. Apply it before deploying the API. Availability is a listing status, not an inventory count. Orders retain the unit, manufacturer and address at checkout, including both orders for mixed currencies. The service takes no online payment and schedules no delivery.
+
+## Seller Excel import
+
+Use Go 1.24+ for local builds. POST the raw .xlsx bytes to `/api/v1/medicines/import?mode=preview` with the seller session and `X-PharmaLink: web`. Send the same bytes with `mode=commit` after confirmation. Each response includes the original row numbers, field errors, duplicates and counts. A commit validates the workbook again and inserts the new entries in one transaction only if every entry is valid. Repeated batches leave current prices and availability intact.
+
+Only the first sheet is read. Use the frontend template or put the required headers (Medicine name, Price, Currency, Expiry date) in the first 20 rows. Optional columns are Manufacturer, Sale unit and Out of stock. Use positive prices with at most four decimals and Excel dates, YYYY-MM-DD or DD.MM.YYYY. The parser accepts EN, RU and TJ headings. Limits are 1,000 nonempty entries, 10,000 physical rows, 5 MiB uploaded and 32 MiB expanded. A reverse proxy must allow the upload size.

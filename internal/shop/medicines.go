@@ -43,16 +43,42 @@ func (s *Server) medicines(_ http.ResponseWriter, r *http.Request, u User) (any,
 var priceRE = regexp.MustCompile(`^(0|[1-9][0-9]{0,7})(\.[0-9]{1,4})?$`)
 
 type listing struct {
-	Name, Price, Currency, Expiry, Producer, Unit string
-	SoldOut                                       bool
+	Name     string `json:"name"`
+	Price    string `json:"price"`
+	Currency string `json:"currency"`
+	Expiry   string `json:"expiry"`
+	Producer string `json:"producer"`
+	Unit     string `json:"unit"`
+	SoldOut  bool   `json:"soldOut"`
 }
 
-func (m listing) valid() bool {
-	_, err := time.Parse(time.DateOnly, m.Expiry)
-	return err == nil && m.Expiry >= "0001-01-01" && m.Name != "" && utf8.RuneCountInString(m.Name) <= 150 &&
-		utf8.RuneCountInString(m.Producer) <= 120 && utf8.RuneCountInString(m.Unit) <= 32 &&
-		priceRE.MatchString(m.Price) && strings.Trim(m.Price, "0.") != "" && (m.Currency == "TJS" || m.Currency == "USD")
+func (m listing) valid() bool { return len(m.fieldErrors()) == 0 }
+
+func (m listing) fieldErrors() []string {
+	var fields []string
+	if m.Name == "" || utf8.RuneCountInString(m.Name) > 150 {
+		fields = append(fields, "name")
+	}
+	if !priceRE.MatchString(m.Price) || strings.Trim(m.Price, "0.") == "" {
+		fields = append(fields, "price")
+	}
+	if m.Currency != "USD" && m.Currency != "TJS" {
+		fields = append(fields, "currency")
+	}
+	if _, err := time.Parse(time.DateOnly, m.Expiry); err != nil || m.Expiry < "0001-01-01" {
+		fields = append(fields, "expiry")
+	}
+	if utf8.RuneCountInString(m.Producer) > 120 {
+		fields = append(fields, "producer")
+	}
+	if utf8.RuneCountInString(m.Unit) > 32 {
+		fields = append(fields, "unit")
+	}
+	return fields
 }
+
+const insertListing = `INSERT INTO wholesaler_offers(wholesaler_id,name,display_price,currency,expiry_date,producer,sale_unit,sold_out)
+ VALUES($1,$2,$3::text::numeric,$4,$5::text::date,$6,$7,$8)`
 
 func (s *Server) save(_ http.ResponseWriter, r *http.Request, u User) (any, error) {
 	var m listing
@@ -66,8 +92,7 @@ func (s *Server) save(_ http.ResponseWriter, r *http.Request, u User) (any, erro
 		return nil, invalid
 	}
 	args := []any{u.ID, m.Name, m.Price, m.Currency, m.Expiry, m.Producer, m.Unit, m.SoldOut}
-	sql := `INSERT INTO wholesaler_offers(wholesaler_id,name,display_price,currency,expiry_date,producer,sale_unit,sold_out)
- VALUES($1,$2,$3::text::numeric,$4,$5::text::date,$6,$7,$8)`
+	sql := insertListing
 	if r.Method == "PUT" {
 		id, err := uuid.Parse(r.PathValue("id"))
 		if err != nil {
